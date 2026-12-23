@@ -1,0 +1,6 @@
+const { PrismaClient } = require('@prisma/client')
+const p = new PrismaClient({ datasourceUrl: process.env.ADMIN_URL })
+p.$executeRawUnsafe('CREATE DATABASE fabbly_soa')
+  .then(() => console.log('База fabbly_soa створена'))
+  .catch((e) => console.log('Помилка:', e.message))
+  .finally(() => p.$disconnect())

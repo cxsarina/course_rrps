@@ -1,0 +1,492 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUM — перерахування можливих значень
+// ============================================================
+
+enum Role {
+  CLIENT
+  OPERATOR
+  MANAGER
+  ADMIN
+}
+
+enum OrderType {
+  CATALOG  
+  CUSTOM   
+}
+
+enum OrderStatus {
+  PENDING        // очікує підтвердження
+  CONFIRMED      // підтверджено менеджером
+  QUEUED         // у черзі на друк
+  PRINTING       // друкується зараз
+  READY          // готово до відправки
+  SHIPPED        // відправлено
+  DELIVERED      // доставлено
+  CANCELLED      // скасовано
+}
+
+enum PaymentMethod {
+  ONLINE       // оплата через LiqPay
+  ON_DELIVERY  // оплата при отриманні (тільки для каталогу)
+}
+
+enum PaymentType {
+  DEPOSIT  // передоплата (для кастомних замовлень)
+  FULL     // повна оплата
+}
+
+enum PaymentStatus {
+  PENDING   // очікує оплати
+  SUCCESS   // оплачено успішно
+  FAILED    // помилка оплати
+  REFUNDED  // повернено кошти
+}
+
+enum FilamentMaterial {
+  PLA
+  PETG
+  ABS
+  TPU
+}
+
+enum ModelFormat {
+  STL
+  OBJ
+}
+
+enum AnalysisStatus {
+  PENDING     // щойно завантажено, ще не аналізується
+  PROCESSING  // AI аналізує зараз
+  DONE        // аналіз завершено
+  FAILED      // аналіз не вдався
+}
+
+enum PrintJobStatus {
+  QUEUED    // у черзі
+  PRINTING  // друкується
+  DONE      // завершено успішно
+  FAILED    // помилка під час друку
+}
+
+enum PrinterStatus {
+  IDLE     // вільний
+  PRINTING // друкує
+  ERROR    // помилка
+  OFFLINE  // офлайн
+}
+
+enum FilamentRole {
+  MAIN      
+  SECONDARY  
+}
+
+// ============================================================
+// ТАБЛИЦЯ: User — всі користувачі системи
+// ============================================================
+
+model User {
+  id         String   @id @default(uuid())
+  email      String   @unique
+  password   String?  // null якщо вхід через Google
+  googleId   String?  @unique // ID з Google OAuth
+  firstName  String
+  lastName   String
+  phone      String?
+  role       Role     @default(CLIENT)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  // зв'язки
+  orderGroups     OrderGroup[]
+  operatorOrders  Order[]  @relation("OperatorOrders")
+  reviews         Review[]        // відгуки клієнта
+  conversations   Conversation[]  // діалоги підтримки
+  messages        Message[]       // повідомлення в чаті
+  managedPrinters Printer[]       // принтери оператора
+  priceUpdates    PriceSettings[] // зміни налаштувань ціни
+}
+
+model CatalogSlicedFile {
+  id            String      @id @default(uuid())
+  material      String      // "PLA", "PETG", "ABS", "TPU"
+  fileUrl       String      // Хмарне посилання на файл у Firebase Storage
+  
+  catalogItemId String
+  catalogItem   CatalogItem @relation(fields: [catalogItemId], references: [id], onDelete: Cascade)
+  
+  createdAt     DateTime    @default(now())
+
+  // Унікальний індекс, щоб для однієї моделі не було двох файлів на один і той самий матеріал
+  @@unique([catalogItemId, material])
+}
+// ============================================================
+// ТАБЛИЦЯ: CatalogItem — товари в каталозі від адміна
+// ============================================================
+
+model CatalogItem {
+  id                 String             @id @default(uuid())
+  name               String
+  description        String
+  imageUrls          String[]           // масив посилань на фото
+  price              Float              // базова ціна адміна (без урахування матеріалу)
+  availableMaterials FilamentMaterial[] // які матеріали підтримує ця фігурка
+  infill             Float              // відсоток заповнення
+  weight             Float              // вага в грамах
+  printTime          Float              // час друку в хвилинах
+  isActive           Boolean            @default(true) // видно в каталозі чи ні
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  // зв'язки
+  orderItems CatalogOrderItem[]
+  reviews    Review[]
+  slicedFiles CatalogSlicedFile[]
+}
+
+// ============================================================
+// ТАБЛИЦЯ: OrderGroup — група замовлень 
+// ТАБЛИЦЯ: Order — конкретне замовлення (каталог або кастом) з деталями та оплатами
+// ============================================================
+model OrderGroup {
+  id              String        @id @default(uuid())
+  userId          String?
+  user            User?         @relation(fields: [userId], references: [id])
+  guestPhone      String?
+  guestEmail      String?
+  
+  status          OrderGroupStatus @default(PENDING)
+  totalPrice      Float
+  deliveryAddress String
+  deliveryService String?
+  trackingNumber  String?
+  paymentMethod   PaymentMethod
+  cancelReason    String?
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  orders          Order[]
+  payments        Payment[]
+}
+
+enum OrderGroupStatus {
+  PENDING
+  CONFIRMED
+  IN_PROGRESS
+  READY
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+model Order {
+  id              String        @id @default(uuid())
+  orderGroupId    String
+  orderGroup      OrderGroup    @relation(fields: [orderGroupId], references: [id])
+
+  orderType       OrderType
+  status          OrderStatus   @default(PENDING)
+  totalPrice      Float
+  adminPriceAdjust Float?
+
+  printerId       String?
+  printer         Printer?      @relation(fields: [printerId], references: [id])
+  cancelReason    String?     
+
+  operatorId    String?
+  operator      User?    @relation("OperatorOrders", fields: [operatorId], references: [id])
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  catalogDetails  CatalogOrderDetails?
+  customDetails   CustomOrderDetails?
+  printJobs       PrintJob[]
+  reviews         Review[]
+}
+
+// ============================================================
+// ТАБЛИЦЯ: CatalogOrderDetails — деталі замовлення з каталогу
+// ============================================================
+
+model CatalogOrderDetails {
+  id      String @id @default(uuid())
+  orderId String @unique
+  order   Order  @relation(fields: [orderId], references: [id])
+
+  // позиції кошика
+  items CatalogOrderItem[]
+}
+
+// ============================================================
+// ТАБЛИЦЯ: CatalogOrderItem — позиції кошика (каталог)
+// ============================================================
+
+model CatalogOrderItem {
+  id               String              @id @default(uuid())
+  catalogDetailsId String
+  catalogDetails   CatalogOrderDetails @relation(fields: [catalogDetailsId], references: [id])
+
+  catalogItemId String
+  catalogItem   CatalogItem @relation(fields: [catalogItemId], references: [id])
+
+  quantity  Int   // кількість копій
+  itemPrice Float // ціна на момент замовлення
+  materialWeightUsed Float? 
+  material  FilamentMaterial // матеріал для цієї позиції
+  // обрані котушки (колір) для цієї позиції
+  filaments OrderFilament[]
+}
+
+// ============================================================
+// ТАБЛИЦЯ: OrderFilament — обрані котушки для замовлення
+// ============================================================
+
+model OrderFilament {
+  id   String      @id @default(uuid())
+  role FilamentRole @default(MAIN) 
+
+  filamentId String
+  filament   Filament @relation(fields: [filamentId], references: [id])
+
+  // прив'язка або до позиції каталогу або до кастомного замовлення
+  catalogOrderItemId   String?
+  catalogOrderItem     CatalogOrderItem?   @relation(fields: [catalogOrderItemId], references: [id])
+  customOrderDetailsId String?
+  customOrderDetails   CustomOrderDetails? @relation(fields: [customOrderDetailsId], references: [id])
+}
+
+// ============================================================
+// ТАБЛИЦЯ: CustomOrderDetails — деталі кастомного замовлення
+// ============================================================
+
+model CustomOrderDetails {
+  id      String @id @default(uuid())
+  orderId String @unique
+  order   Order  @relation(fields: [orderId], references: [id])
+
+  // файл моделі (тимчасовий, тільки для операторів)
+  fileUrl        String       // посилання на завантажений файл
+  fileName       String       // оригінальна назва файлу
+  fileFormat     ModelFormat  // STL або OBJ
+  
+  quantity       Int      @default(1) 
+  // AI аналіз
+  analysisStatus  AnalysisStatus @default(PENDING)
+  hasIssues       Boolean?       // чи знайшов AI проблеми
+  issuesDescription String?      // опис проблем
+  printOrientation  String?      // оптимальна орієнтація (JSON)
+  estimatedWeight   Float?       // розрахована вага в грамах
+  estimatedTime     Float?       // розрахований час в хвилинах
+  sizeX             Float?       // розміри моделі в мм
+  sizeY             Float?
+  sizeZ             Float?
+
+  // параметри друку обрані клієнтом
+  material            FilamentMaterial
+  infill              Float             // відсоток заповнення
+
+  // рекомендації AI (для порівняння з вибором клієнта)
+  aiSuggestedMaterial FilamentMaterial?
+  aiSuggestedInfill   Float?
+
+  // опис призначення деталі від клієнта (для AI рекомендацій)
+  purposeDescription String?
+
+  // обрані котушки (колір) — через OrderFilament
+  filaments OrderFilament[]
+  slicedFileUrl String? 
+  // деталі розрахунку ціни (для адміна)
+  materialCost      Float?   // вартість матеріалу
+  timeCost          Float?   // вартість часу
+  complexityFee     Float?   // надбавка за складність
+  markupAmount      Float?   // сума прибутку
+  materialWeightUsed Float?
+  priceBreakdown    Json?    // повний розбір у JSON
+}
+
+// ============================================================
+// ТАБЛИЦЯ: Payment — оплата через LiqPay
+// ============================================================
+
+model Payment {
+  id            String        @id @default(uuid())
+  orderGroupId  String
+  orderGroup    OrderGroup    @relation(fields: [orderGroupId], references: [id])
+
+  liqpayOrderId String        @unique // ID транзакції в LiqPay
+  amount        Float         // сума оплати в гривнях
+  type          PaymentType   // DEPOSIT або FULL
+  status        PaymentStatus @default(PENDING)
+  paidAt        DateTime?     // коли пройшла оплата
+
+  createdAt     DateTime      @default(now())
+}
+
+// ============================================================
+// ТАБЛИЦЯ: FilamentType — типи пластику з базовими цінами
+// ============================================================
+
+model FilamentType {
+  id               String           @id @default(uuid())
+  material         FilamentMaterial @unique
+  basePricePerGram Float            // базова ціна за грам
+
+  filaments Filament[] // котушки цього типу
+}
+
+// ============================================================
+// ТАБЛИЦЯ: Filament — конкретні котушки на складі
+// ============================================================
+
+model Filament {
+  id             String       @id @default(uuid())
+  name           String       // назва (наприклад "PLA триколірний")
+  filamentTypeId String
+  filamentType   FilamentType @relation(fields: [filamentTypeId], references: [id])
+  brand String? // виробник котушки (Bambu, eSUN, Polymaker тощо)
+  color          String  // колір пластику
+  weightTotal    Float   // початкова вага в грамах
+  weightLeft     Float   // залишок в грамах
+  minWeightAlert Float  @default(50) // мінімальний залишок для сповіщення менеджера
+  pricePerGram   Float?  // своя ціна (якщо відрізняється від базової)
+  isActive       Boolean @default(true) // доступна для замовлень
+
+  createdAt DateTime @default(now())
+
+  orderFilaments OrderFilament[] 
+}
+
+// ============================================================
+// ТАБЛИЦЯ: Printer — принтери Bambu Lab
+// ============================================================
+
+model Printer {
+  id         String        @id @default(uuid())
+  name       String        // назва принтера (наприклад "Bambu Lab A1 #1")
+  model      String        // модель принтера
+  ipAddress  String        // IP для MQTT з'єднання
+  accessCode String?       // код доступу до принтера
+  serialNumber String?     // серійний номер для ідентифікації фізичного пристрою
+  status     PrinterStatus @default(OFFLINE)
+
+  nozzleTemp Float?
+  bedTemp    Float?
+
+  operatorId String?
+  operator   User?   @relation(fields: [operatorId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  orders    Order[]
+  printJobs PrintJob[]
+}
+
+// ============================================================
+// ТАБЛИЦЯ: PrintJob — завдання друку на принтері
+// ============================================================
+
+model PrintJob {
+  id        String         @id @default(uuid())
+  orderId   String
+  order     Order          @relation(fields: [orderId], references: [id])
+  printerId String
+  printer   Printer        @relation(fields: [printerId], references: [id])
+
+  status     PrintJobStatus @default(QUEUED)
+  progress   Float          @default(0) 
+  startedAt  DateTime?
+  finishedAt DateTime?
+
+  createdAt DateTime @default(now())
+}
+
+// ============================================================
+// ТАБЛИЦЯ: Review — відгуки та оцінки
+// ============================================================
+
+model Review {
+  id            String       @id @default(uuid())
+  userId        String
+  user          User         @relation(fields: [userId], references: [id])
+  catalogItemId String?
+  catalogItem   CatalogItem? @relation(fields: [catalogItemId], references: [id])
+  orderId       String?
+  order         Order?       @relation(fields: [orderId], references: [id])
+  rating        Int
+  comment       String?
+  createdAt     DateTime     @default(now())
+}
+
+// ============================================================
+// ТАБЛИЦЯ: Conversation — діалог підтримки
+// ============================================================
+
+model Conversation {
+  id              String   @id @default(uuid())
+  userId          String?  // null для гостя
+  user            User?    @relation(fields: [userId], references: [id])
+  guestSessionId  String?  // тимчасовий ID браузера для гостя
+  subject         String?  // тема діалогу
+  isOpen          Boolean  @default(true) // відкритий чи закритий
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  messages Message[]
+}
+
+// ============================================================
+// ТАБЛИЦЯ: Message — повідомлення в чаті підтримки
+// ============================================================
+
+model Message {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id])
+
+  senderId    String?  // null якщо від гостя
+  sender      User?    @relation(fields: [senderId], references: [id])
+  isFromGuest Boolean  @default(false) // чи від гостя
+  content     String   // текст повідомлення
+  isRead      Boolean  @default(false)
+
+  createdAt DateTime @default(now())
+}
+
+// ============================================================
+// ТАБЛИЦЯ: PriceSettings — налаштування ціноутворення
+// ============================================================
+
+model PriceSettings {
+  id                  String   @id @default(uuid())
+  pricePerHour        Float    // ціна за годину роботи принтера (електрика + амортизація)
+  markupPercent       Float    // загальна націнка у відсотках (прибуток)
+  depositPercent      Float    // відсоток передоплати для кастомних замовлень
+  complexityMarkup    Float    @default(0.3)  // макс надбавка за складність (0-1)
+  timeMarginPercent   Float    @default(20)   // буфер часу у відсотках
+  electricityPerHour  Float    @default(5)    // вартість електрики грн/год
+
+  updatedAt    DateTime @default(now()) @updatedAt
+  updatedById  String
+  updatedBy    User     @relation(fields: [updatedById], references: [id])
+}
+
+model StockReservation {
+  id            String   @id @default(uuid())
+  reservationId String
+  filamentId    String
+  grams         Float
+  status        String   @default("ACTIVE")
+  createdAt     DateTime @default(now())
+
+  @@unique([reservationId, filamentId])
+}

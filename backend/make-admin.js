@@ -1,0 +1,5 @@
+const { PrismaClient } = require('@prisma/client')
+const p = new PrismaClient()
+p.user.update({ where: { email: 'admin@test.local' }, data: { role: 'ADMIN' } })
+  .then((u) => console.log('role =', u.role))
+  .finally(() => p.$disconnect())
